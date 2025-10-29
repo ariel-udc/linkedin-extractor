@@ -190,16 +190,7 @@ class ProfileContactsExtractor:
             # Click the contacts link
             contacts_link.click()
             
-            # Wait for contacts page to load
-            wait = WebDriverWait(self.driver, config.WAIT_TIMEOUT)
-            try:
-                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".search-results-container")))
-            except:
-                # Fallback selectors for search results
-                try:
-                    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".reusable-search__result-container")))
-                except:
-                    wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".search-results")))
+            time.sleep(3)
             
             logging.info("Contacts page loaded successfully!")
             
@@ -227,12 +218,7 @@ class ProfileContactsExtractor:
                 try:
                     # Try different selectors for next page button
                     next_selectors = [
-                        "//button[@aria-label='Next']",
-                        "//button[contains(@class, 'artdeco-pagination__button--next')]",
-                        "//button[contains(@aria-label, 'Next')]",
-                        "//button[contains(@aria-label, 'Siguiente')]",
-                        "//li[@class='artdeco-pagination__indicator artdeco-pagination__indicator--number']/following-sibling::li/button",
-                        "//use[@href='#chevron-right-small']/ancestor::button"
+                        "//button//span/span[contains(text(), 'Next')]/ancestor::button"
                     ]
                     
                     for selector in next_selectors:
@@ -280,21 +266,14 @@ class ProfileContactsExtractor:
         try:
             logging.info(f"Extracting contacts from page {page_number}...")
             
-            # Find all mb1 containers on current page
-            mb1_containers = self.driver.find_elements(By.XPATH, "//*[@class='mb1']")
-            logging.info(f"Found {len(mb1_containers)} mb1 containers on page {page_number}")
+            # Find all LinkedIn profile links first
+            profile_links = self.driver.find_elements(By.XPATH, ".//p/a[contains(@href, 'linkedin.com/in/')]")
+            logging.info(f"Found {len(profile_links)} profile links on page {page_number}")
             
             page_contacts = 0
             
-            for container in mb1_containers:
+            for profile_link in profile_links:
                 try:
-                    # Look for LinkedIn profile link within this container
-                    profile_links = container.find_elements(By.XPATH, ".//a[contains(@href, 'linkedin.com/in/')]")
-                    
-                    if not profile_links:
-                        continue  # Skip if no profile link found
-                    
-                    profile_link = profile_links[0]  # Take the first one
                     profile_url = profile_link.get_attribute("href")
                     
                     if not profile_url:
@@ -304,54 +283,47 @@ class ProfileContactsExtractor:
                     if any(contact['profile_url'] == profile_url for contact in self.contacts):
                         continue
                     
+                    # Find the container by going up 3 levels in the DOM hierarchy
+                    container = None
+                    try:
+                        ancestors = profile_link.find_elements(By.XPATH, "./ancestor::*")
+                        if len(ancestors) >= 2:
+                            container = ancestors[-2]
+                    
+                    except Exception as container_error:
+                        logging.warning(f"Failed to find container for link {profile_url}: {container_error}")
+                        container = None
+                    
                     # Extract name from the link text
                     name = ""
-                    spans = profile_link.find_elements(By.TAG_NAME, "span")
-                    for span in spans:
-                        span_text = span.text.strip()
-                        if (span_text and 
-                            not span_text.startswith("Ver el perfil") and 
-                            not span_text.startswith("View") and
-                            span_text != "• 2º" and 
-                            span_text != "Contacto de 2.º grado" and
-                            len(span_text) > 2):
-                            name = span_text
-                            break
+                    name = profile_link.text.strip()
+
                     
-                    if not name:
-                        link_text = profile_link.text.strip()
-                        if link_text and not link_text.startswith("Ver el perfil"):
-                            name = link_text
-                    
-                    # Extract additional info from mb1 container divs
+                    # Extract additional info from container divs (if container found)
                     alternative_name = ""
                     job_position = ""
                     location = ""
                     
-                    try:
-                        # Get all direct div children of the mb1 container
-                        divs = container.find_elements(By.XPATH, "./div")
-                        
-                        # div[0] = alternative name
-                        if len(divs) > 0:
-                            alt_name_text = divs[0].text.strip()
-                            if alt_name_text:
-                                alternative_name = alt_name_text
-                        
-                        # div[1] = job position
-                        if len(divs) > 1:
-                            job_text = divs[1].text.strip()
-                            if job_text:
-                                job_position = job_text
-                        
-                        # div[2] = location
-                        if len(divs) > 2:
-                            location_text = divs[2].text.strip()
-                            if location_text:
-                                location = location_text
-                                
-                    except Exception as div_error:
-                        logging.warning(f"Failed to extract div info for {name}: {div_error}")
+                    if container:
+                        try:
+                            # Get all direct div children of the container
+                            divs = container.find_elements(By.XPATH, "./div")
+                            ps = container.find_elements(By.XPATH, "./p")
+                            if len(ps) > 0:
+                                alternative_name = ps[0].text.strip()
+                                if alternative_name:
+                                    alternative_name = alternative_name
+                            if len(ps) > 1:
+                                job_position = ps[1].text.strip()
+                                if job_position:
+                                    job_position = job_position
+                            if len(ps) > 2:
+                                location = ps[2].text.strip()
+                                if location:
+                                    location = location
+                                    
+                        except Exception as div_error:
+                            logging.warning(f"Failed to extract div info for {name}: {div_error}")
                     
                     if not name or not profile_url:
                         continue
@@ -370,7 +342,7 @@ class ProfileContactsExtractor:
                     logging.info(f"Page {page_number} - Extracted: {name} | Alt: {alternative_name} | Job: {job_position} | Location: {location}")
                     
                 except Exception as e:
-                    logging.warning("Failed to extract data from mb1 container", exc_info=True)
+                    logging.warning("Failed to extract data from profile link", exc_info=True)
                     continue
                     
             logging.info(f"Extracted {page_contacts} new contacts from page {page_number}. Total so far: {len(self.contacts)}")
