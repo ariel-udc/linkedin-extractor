@@ -26,11 +26,14 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 class ProfileContactsExtractor:
-    def __init__(self, headless=False, keep_browser_open=False):
+    def __init__(self, headless=False, keep_browser_open=False, checkpoint_file=None):
         self.driver = None
         self.headless = headless
         self.keep_browser_open = keep_browser_open
         self.contacts = []
+        self.checkpoint_file = checkpoint_file
+        self.last_successful_page = 0
+        self.processed_urls = set()  # Track which profile URLs we've already extracted
         
     def setup_driver(self):
         try:
@@ -95,7 +98,7 @@ class ProfileContactsExtractor:
             # Check for verification code requirement
             try:
                 # Wait a bit to see if verification is required
-                time.sleep(3)
+                config.random_sleep(2, 4)
                 
                 # Check for verification code input field
                 verification_elements = self.driver.find_elements(By.CSS_SELECTOR, "input[name='pin']")
@@ -126,15 +129,89 @@ class ProfileContactsExtractor:
             logging.error("Login failed", exc_info=True)
             raise
         
+    def is_error_page(self):
+        """Detect if we're on a LinkedIn error page"""
+        try:
+            # Check for common error indicators
+            error_indicators = [
+                "//h1[contains(text(), 'Oops')]",
+                "//h1[contains(text(), 'oops')]",
+                "//h1[contains(text(), 'Error')]",
+                "//h1[contains(text(), 'error')]",
+                "//div[contains(text(), 'Something went wrong')]",
+                "//div[contains(text(), 'something went wrong')]",
+                "//*[contains(text(), 'Try again')]",
+                "//*[contains(text(), 'try again')]"
+            ]
+
+            for indicator in error_indicators:
+                elements = self.driver.find_elements(By.XPATH, indicator)
+                if elements:
+                    logging.warning(f"Error page detected with indicator: {indicator}")
+                    return True
+
+            return False
+
+        except Exception as e:
+            logging.warning(f"Error checking for error page: {e}")
+            return False
+
+    def save_checkpoint(self, profile_url, page_number):
+        """Save current progress to checkpoint file"""
+        if not self.checkpoint_file:
+            return
+
+        try:
+            os.makedirs(os.path.dirname(self.checkpoint_file), exist_ok=True)
+
+            checkpoint_data = {
+                "profile_url": profile_url,
+                "last_successful_page": page_number,
+                "total_contacts": len(self.contacts),
+                "processed_urls": list(self.processed_urls),
+                "contacts": self.contacts,
+                "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")
+            }
+
+            with open(self.checkpoint_file, 'w', encoding='utf-8') as f:
+                json.dump(checkpoint_data, f, indent=2, ensure_ascii=False)
+
+            logging.info(f"Checkpoint saved: Page {page_number}, {len(self.contacts)} contacts")
+
+        except Exception as e:
+            logging.error(f"Failed to save checkpoint: {e}", exc_info=True)
+
+    def load_checkpoint(self):
+        """Load progress from checkpoint file if it exists"""
+        if not self.checkpoint_file or not os.path.exists(self.checkpoint_file):
+            return None
+
+        try:
+            with open(self.checkpoint_file, 'r', encoding='utf-8') as f:
+                checkpoint_data = json.load(f)
+
+            self.contacts = checkpoint_data.get('contacts', [])
+            self.processed_urls = set(checkpoint_data.get('processed_urls', []))
+            self.last_successful_page = checkpoint_data.get('last_successful_page', 0)
+
+            logging.info(f"Checkpoint loaded: Resuming from page {self.last_successful_page + 1}")
+            logging.info(f"Already extracted {len(self.contacts)} contacts")
+
+            return checkpoint_data
+
+        except Exception as e:
+            logging.error(f"Failed to load checkpoint: {e}", exc_info=True)
+            return None
+
     def navigate_to_profile(self, profile_url):
         try:
             logging.info(f"Navigating to profile: {profile_url}")
             self.driver.get(profile_url)
-            
-            # Just wait a moment for page to load
-            time.sleep(3)
+
+            # Wait with random delay to appear more human-like
+            config.random_sleep(2, 4)
             logging.info("Profile loaded successfully!")
-            
+
         except Exception as e:
             logging.error("Failed to navigate to profile", exc_info=True)
             raise
@@ -190,78 +267,155 @@ class ProfileContactsExtractor:
             
             # Click the contacts link
             contacts_link.click()
-            
-            time.sleep(3)
-            
+
+            config.random_sleep(2, 4)
+
             logging.info("Contacts page loaded successfully!")
             
         except Exception as e:
             logging.error("Failed to click contacts link", exc_info=True)
             raise
             
-    def load_all_contacts_with_pagination(self):
+    def load_all_contacts_with_pagination(self, profile_url):
         try:
             logging.info("Loading all contacts with pagination...")
-            
-            page_count = 1
-            
+
+            # Check if we should resume from checkpoint
+            checkpoint_data = self.load_checkpoint()
+            page_count = self.last_successful_page + 1 if checkpoint_data else 1
+
+            # If resuming, navigate to the correct page
+            if page_count > 1:
+                logging.info(f"Resuming from page {page_count}...")
+                # Navigate through pages to get to the resume point
+                for i in range(1, page_count):
+                    config.random_sleep(2, 4)
+                    next_button = self._find_next_button()
+                    if next_button:
+                        self._click_next_button(next_button)
+                    else:
+                        logging.warning(f"Could not navigate to page {page_count}, starting from page {i}")
+                        page_count = i
+                        break
+
+            page_retry_count = 0
+
             while True:
                 logging.info(f"Processing page {page_count}...")
-                
-                # Wait for current page to load
-                time.sleep(config.SCROLL_PAUSE_TIME)
-                
-                # Extract contacts from current page
-                self.extract_contacts_from_current_page(page_count)
-                
-                # Look for next page button
-                next_button = None
-                try:
-                    # Try different selectors for next page button
-                    next_selectors = [
-                        "//button//span/span[contains(text(), 'Next')]/ancestor::button"
-                    ]
-                    
-                    for selector in next_selectors:
+
+                # Wait for current page to load with random delay
+                config.random_sleep(3, 6)
+
+                # Check for error page
+                if self.is_error_page():
+                    logging.warning(f"Error page detected on page {page_count}")
+
+                    if page_retry_count < config.MAX_PAGE_RETRIES:
+                        page_retry_count += 1
+                        backoff_delay = config.RETRY_BACKOFF_BASE ** page_retry_count
+                        logging.info(f"Retry attempt {page_retry_count}/{config.MAX_PAGE_RETRIES} after {backoff_delay}s")
+
+                        # Wait with exponential backoff
+                        time.sleep(backoff_delay)
+
+                        # Try to recover: go back, wait, then forward
                         try:
-                            buttons = self.driver.find_elements(By.XPATH, selector)
-                            for button in buttons:
-                                if button.is_displayed() and button.is_enabled():
-                                    next_button = button
-                                    break
-                            if next_button:
-                                break
-                        except:
+                            logging.info("Attempting recovery: navigating back then forward...")
+                            self.driver.back()
+                            config.random_sleep(2, 4)
+                            self.driver.forward()
+                            config.random_sleep(3, 5)
+
+                            # Check if recovery worked
+                            if not self.is_error_page():
+                                logging.info("Recovery successful! Continuing extraction...")
+                                page_retry_count = 0  # Reset retry count
+                                continue
+                            else:
+                                logging.warning("Recovery failed, error page still present")
+                                continue
+
+                        except Exception as recovery_error:
+                            logging.error(f"Recovery attempt failed: {recovery_error}")
                             continue
-                            
-                except Exception as e:
-                    logging.warning(f"Error looking for next button: {e}")
-                
+                    else:
+                        logging.error(f"Max retries ({config.MAX_PAGE_RETRIES}) reached for page {page_count}")
+                        logging.info("Saving progress and stopping extraction")
+                        self.save_checkpoint(profile_url, page_count - 1)
+                        break
+
+                # Extract contacts from current page
+                try:
+                    self.extract_contacts_from_current_page(page_count)
+                    page_retry_count = 0  # Reset retry count on success
+                    self.last_successful_page = page_count
+
+                    # Save checkpoint periodically
+                    if page_count % config.CHECKPOINT_INTERVAL == 0:
+                        self.save_checkpoint(profile_url, page_count)
+
+                except Exception as extract_error:
+                    logging.error(f"Failed to extract contacts from page {page_count}: {extract_error}")
+                    # Continue to next page even if extraction fails
+
+                # Look for next page button
+                next_button = self._find_next_button()
+
                 if next_button:
                     try:
                         logging.info(f"Found next page button, clicking to load page {page_count + 1}...")
-                        
-                        # Scroll to button and click
-                        self.driver.execute_script("arguments[0].scrollIntoView(true);", next_button)
-                        time.sleep(1)
-                        next_button.click()
-                        
-                        # Wait for page to load
-                        time.sleep(config.SCROLL_PAUSE_TIME)
+                        self._click_next_button(next_button)
                         page_count += 1
-                        
+
                     except Exception as click_error:
                         logging.warning(f"Failed to click next button: {click_error}")
                         break
                 else:
                     logging.info("No more pages found. Pagination complete.")
                     break
-                    
+
+            # Save final checkpoint
+            self.save_checkpoint(profile_url, page_count)
             logging.info(f"Finished loading all contacts. Total pages processed: {page_count}")
-                
+
         except Exception as e:
             logging.error("Failed to load contacts with pagination", exc_info=True)
+            # Save checkpoint before raising exception
+            if hasattr(self, 'last_successful_page'):
+                self.save_checkpoint(profile_url, self.last_successful_page)
             raise
+
+    def _find_next_button(self):
+        """Helper method to find the next page button"""
+        try:
+            next_selectors = [
+                "//button//span/span[contains(text(), 'Next')]/ancestor::button"
+            ]
+
+            for selector in next_selectors:
+                try:
+                    buttons = self.driver.find_elements(By.XPATH, selector)
+                    for button in buttons:
+                        if button.is_displayed() and button.is_enabled():
+                            return button
+                except:
+                    continue
+
+            return None
+
+        except Exception as e:
+            logging.warning(f"Error looking for next button: {e}")
+            return None
+
+    def _click_next_button(self, button):
+        """Helper method to click next button with random delays"""
+        # Scroll to button and click
+        self.driver.execute_script("arguments[0].scrollIntoView(true);", button)
+        config.random_sleep(0.5, 1.5)
+        button.click()
+
+        # Wait for page to load with random delay
+        config.random_sleep(3, 6)
             
     def extract_contacts_from_current_page(self, page_number):
         try:
@@ -279,10 +433,13 @@ class ProfileContactsExtractor:
                     
                     if not profile_url:
                         continue
-                    
+
                     # Check if we already have this contact (avoid duplicates)
-                    if any(contact['profile_url'] == profile_url for contact in self.contacts):
+                    if profile_url in self.processed_urls:
                         continue
+
+                    # Mark this URL as processed
+                    self.processed_urls.add(profile_url)
                     
                     # Find the container by going up 3 levels in the DOM hierarchy
                     container = None
@@ -437,19 +594,19 @@ class ProfileContactsExtractor:
             self.setup_driver()
             self.login(email, password)
             self.navigate_to_profile(profile_url)
-            
+
             # Debug pause if keep browser open is enabled
             if self.keep_browser_open:
                 logging.info("Browser kept open for debugging. Check the profile page now.")
                 input("Press Enter when ready to continue with extraction...")
-            
+
             self.click_contacts_link()
-            self.load_all_contacts_with_pagination()
+            self.load_all_contacts_with_pagination(profile_url)
             self.save_to_file(output_file, profile_url)
-            
+
         except Exception as e:
             logging.error("Application error occurred", exc_info=True)
-            
+
         finally:
             if self.driver:
                 logging.info("Extraction complete. Browser kept open for inspection.")
@@ -462,18 +619,33 @@ def main():
     parser.add_argument("--output-file", default=None, help="Output JSON file name")
     parser.add_argument("--headless", action="store_true", help="Run browser in headless mode")
     parser.add_argument("--keep-browser-open", action="store_true", help="Keep browser open after completion for debugging")
-    
+    parser.add_argument("--resume", action="store_true", help="Resume from previous checkpoint if available")
+    parser.add_argument("--checkpoint-file", default=None, help="Custom checkpoint file path")
+
     args = parser.parse_args()
-    
+
     # Generate output filename if not provided
     if not args.output_file:
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         args.output_file = f"profile_contacts_{timestamp}.json"
-    
+
+    # Set up checkpoint file
+    checkpoint_file = None
+    if args.resume or args.checkpoint_file:
+        if args.checkpoint_file:
+            checkpoint_file = args.checkpoint_file
+        else:
+            # Generate checkpoint filename from profile URL
+            profile_id = args.profile_url.split('/')[-1] or args.profile_url.split('/')[-2]
+            os.makedirs(config.CHECKPOINT_DIR, exist_ok=True)
+            checkpoint_file = os.path.join(config.CHECKPOINT_DIR, f"checkpoint_{profile_id}.json")
+
+        logging.info(f"Checkpoint file: {checkpoint_file}")
+
     # Try to get credentials from environment variables
     email = os.getenv('LINKEDIN_EMAIL')
     password = os.getenv('LINKEDIN_PASSWORD')
-    
+
     if email and password:
         logging.info("Using credentials from .env file")
     else:
@@ -482,8 +654,12 @@ def main():
             email = input("Enter your LinkedIn email: ")
         if not password:
             password = getpass.getpass("Enter your LinkedIn password: ")
-    
-    extractor = ProfileContactsExtractor(headless=args.headless, keep_browser_open=args.keep_browser_open)
+
+    extractor = ProfileContactsExtractor(
+        headless=args.headless,
+        keep_browser_open=args.keep_browser_open,
+        checkpoint_file=checkpoint_file
+    )
     extractor.run(email, password, args.profile_url, args.output_file)
 
 if __name__ == "__main__":
