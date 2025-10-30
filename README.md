@@ -6,14 +6,17 @@ Two CLI tools to extract LinkedIn connection data.
 
 1. Install Firefox browser:
 ```bash
+# macOS
+# Download from https://www.mozilla.org/firefox/
+# Or install via Homebrew:
+brew install --cask firefox
+
 # Ubuntu/Debian
 sudo apt update
 sudo apt install firefox
 
 # CentOS/RHEL
 sudo yum install firefox
-
-# Or download from https://www.mozilla.org/firefox/
 ```
 
 2. Install dependencies:

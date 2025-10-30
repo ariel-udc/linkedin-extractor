@@ -38,27 +38,28 @@ class ProfileContactsExtractor:
     def setup_driver(self):
         try:
             logging.info("Setting up Firefox driver...")
-            
-            # Check if Firefox is installed
+
+            # Check if Firefox is installed (support both Linux and macOS)
             firefox_paths = [
-                "/usr/bin/firefox",
-                "/usr/bin/firefox-esr",
-                "/snap/bin/firefox",
-                "/usr/local/bin/firefox"
+                "/Applications/Firefox.app/Contents/MacOS/firefox",  # macOS
+                "/usr/bin/firefox",  # Linux
+                "/usr/bin/firefox-esr",  # Linux ESR
+                "/snap/bin/firefox",  # Linux Snap
+                "/usr/local/bin/firefox"  # Linux alternative
             ]
-            
+
             firefox_binary = None
             for path in firefox_paths:
-                if shutil.which(path) or (path.startswith('/') and shutil.which(path.split('/')[-1])):
+                if os.path.exists(path):
                     firefox_binary = path
                     break
-            
+
             if not firefox_binary:
                 logging.error("Firefox not found. Please install Firefox browser.")
                 sys.exit(1)
-            
+
             logging.info(f"Using Firefox binary: {firefox_binary}")
-            
+
             firefox_options = Options()
             firefox_options.binary_location = firefox_binary
             
